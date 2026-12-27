@@ -1,0 +1,26 @@
+name: Preise
+on:
+  schedule:
+    - cron: '23 */3 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+concurrency: preise
+jobs:
+  holen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 test_prices.py
+      - run: python3 build_prices.py
+      # Der Zweig hat immer nur einen Stand. Schlägt etwas vorher fehl, bleibt der letzte liegen.
+      - name: Auf den Zweig preise legen
+        run: |
+          git checkout --orphan preise
+          git rm -rq --cached .
+          git add -f preise.json prices.js
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qm "Preise $(date -u +%FT%H:%MZ)"
+          git push -f origin HEAD:refs/heads/preise
