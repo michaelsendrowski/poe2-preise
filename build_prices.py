@@ -1,6 +1,6 @@
 """Holt aktuelle Preise von poe.ninja. Aufruf: python3 build_prices.py [Liga] -> prices.js und preise.json
 Geht etwas schief, bricht das Programm ab und die alten Dateien bleiben, wie sie sind."""
-import datetime, json, os, re, sys, urllib.parse, urllib.request
+import datetime, json, os, sys, urllib.parse, urllib.request
 BASIS = 'https://poe.ninja/poe2/api/economy/'
 
 def hole(pfad, **q):
@@ -22,17 +22,43 @@ def rechne(antworten):
     assert len(out) >= 50 and out['Divine Orb'] > 1, 'Zu wenige oder unsinnige Preise'
     return out
 
-def einzeln(antworten, divine):
-    """Einzigartige Items und Tafeln: „Name|Basis“ (bei Tafeln „Name|Rare“) -> [Exalted, Zahl der Angebote]"""
+def haeufigste(antworten, divine):
+    """Je Item „Name|Basis“ der Eintrag mit den meisten Angeboten, falls es dieselbe Sache mehrfach gibt (z. B. verderbt)"""
     out = {}
     for d in antworten:
         assert d['core']['primary'] in ('divine', 'exalted'), d['core']['primary']
         kurs = divine if d['core']['primary'] == 'divine' else 1
         for l in d['lines']:
             wert = round((l.get('primaryValue') or 0) * kurs, 2); k = l['name'] + '|' + (l.get('variant') or l['baseType'])
-            # Dieselbe Sache mehrfach (z. B. verderbt): die mit den meisten Angeboten zählt
-            if wert > 0 and l.get('listingCount', 0) > out.get(k, [0, -1])[1]: out[k] = [wert, l.get('listingCount', 0)]
+            if wert > 0 and l.get('listingCount', 0) > out.get(k, (0, {'listingCount': -1}))[1].get('listingCount', 0): out[k] = (wert, l)
     return out
+
+def einzeln(antworten, divine):
+    """Einzigartige Items und Tafeln: „Name|Basis“ (bei Tafeln „Name|Rare“) -> [Exalted, Zahl der Angebote]"""
+    return {k: [wert, l.get('listingCount', 0)] for k, (wert, l) in haeufigste(antworten, divine).items()}
+
+def kurve(l):
+    s = l.get('sparkline') or l.get('sparkLine') or {}; punkte = [p if p is None else round(p, 1) for p in s.get('data') or []]
+    return punkte if s.get('totalChange') is not None and sum(p is not None for p in punkte) > 1 else []
+
+def verlaeufe(tausch, angebote, divine):
+    """Verlauf in Prozent zu jedem Preis: Name -> [gehandelte Stückzahl, gemessen in, Punkte]. Bei Items sind die ersten beiden leer.
+    poe.ninja misst den Verlauf im meistgehandelten Paar, bei der Divine Orb also zum Beispiel in Chaos."""
+    out = {}
+    for d in tausch:
+        names = {i['id']: i['name'] for i in d['items'] + d['core']['items']}
+        for l in d['lines']:
+            if l['id'] not in names or not l.get('primaryValue'): continue
+            stueck = (l.get('volumePrimaryValue') or 0) / l['primaryValue']
+            out[names[l['id']]] = [round(stueck, 1 if stueck < 10 else None), l.get('maxVolumeCurrency') or '', kurve(l)]
+    for k, (_, l) in haeufigste(angebote, divine).items():
+        if kurve(l): out[k] = [None, '', kurve(l)]
+    return out
+
+def als_text(p):
+    """Eine Zeile je Preis, damit Änderungen lesbar bleiben"""
+    j = lambda x: json.dumps(x)
+    return '{\n' + ',\n'.join(j(k) + ': ' + ('{\n' + ',\n'.join(j(a) + ': ' + j(b) for a, b in v.items()) + '\n}' if isinstance(v, dict) else j(v)) for k, v in p.items()) + '\n}'
 
 # Ohne die Währungen geht nichts, alles andere darf fehlen
 PFLICHT = ('Currency', 'Essences', 'Ritual', 'Abyss', 'Forgemarks')
@@ -51,10 +77,10 @@ def main():
     liga = sys.argv[1] if len(sys.argv) > 1 else hole('leagues')[0]['id']
     handel, stash = 'exchange/current/overview', 'stash/current/item/overview'
     # Pflicht zuletzt, damit deren Kurs für 1 Divine gilt
-    out = rechne(versuche(handel, liga, DAZU) + [hole(handel, league=liga, type=t) for t in PFLICHT])
-    items = einzeln(versuche(stash, liga, EINZELN), out['Divine Orb'])
-    p = json.dumps(dict(liga=liga, zeit=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), divine=out['Divine Orb'], ex=out, items=items), indent=0)
-    p = re.sub(r'\[\n([\d.]+),\n(\d+)\n\]', r'[\1, \2]', p)
+    tausch = versuche(handel, liga, DAZU) + [hole(handel, league=liga, type=t) for t in PFLICHT]; angebote = versuche(stash, liga, EINZELN)
+    out = rechne(tausch); items = einzeln(angebote, out['Divine Orb'])
+    verlauf = {k: v for k, v in verlaeufe(tausch, angebote, out['Divine Orb']).items() if k in out or k in items}
+    p = als_text(dict(liga=liga, zeit=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), divine=out['Divine Orb'], ex=out, items=items, verlauf=verlauf))
     ort = os.path.dirname(os.path.abspath(__file__))
     for name, text in (('prices.js', '// Quelle: poe.ninja, Werte in Exalted Orbs\nwindow.PREISE=' + p + ';\n'), ('preise.json', p + '\n')):
         with open(os.path.join(ort, name + '.neu'), 'w') as f: f.write(text)
